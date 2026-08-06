@@ -33,7 +33,7 @@ extern "C" {
 #define OFF_SENTINEL   (-2)
 
 #define MAX_MOVES_PER_PLAY  4
-#define MAX_PLAYS         1024  /* generous upper bound */
+#define MAX_PLAYS         4096  /* generous upper bound: max distinct legal plays observed ~1200 (blot-heavy doublet boards); 4096 gives >3x headroom. Keep in sync with bg_fast.py MAX_PLAYS. */
 
 /* ── Board state ───────────────────────────────────────────────── */
 
@@ -95,6 +95,7 @@ int get_legal_plays(const BoardState *state, int d1, int d2,
  * (perspective encoding, always from on-roll player's view).
  */
 void encode_state(const BoardState *state, float *features);
+
 
 /*
  * Flip the turn (WHITE <-> BLACK) in place.

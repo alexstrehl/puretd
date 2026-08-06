@@ -113,6 +113,7 @@ void encode_state(const BoardState *s, float *x) {
     }
 }
 
+
 /* ── Internal: single-move generation ──────────────────────────── */
 
 typedef struct {
