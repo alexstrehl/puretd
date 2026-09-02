@@ -58,6 +58,10 @@ export BENCH_CORE OUTDIR   # OUTDIR must reach the per-sweep child processes
 
 banner() { printf '\n########## %s ##########\n' "$*" | tee -a "$OUT"; }
 
+# Stamp the protocol so a result file says which one produced it.
+printf '# core: %s  host: %s  date: %s\n' \
+  "$BENCH_CORE" "$(hostname -s)" "$(date -u +%FT%TZ)" | tee -a "$OUT"
+
 # Repeat the whole suite SWEEPS times, each a fresh process, then stop. The
 # per-sweep spread is the uncertainty that matters (see README); one long run
 # cannot substitute for it, as it samples a single thermal/scheduling state.
