@@ -1,264 +1,383 @@
-# Self-play compute benchmark (single-core, per-decision)
+# Per-decision compute cost
 
-Cross-engine computational-cost comparison — **PureTD vs gnubg 1.08.003 vs
-Open Sage** — measured from **self-play games**: each engine plays itself on
-one pinned core, and cost is quoted **per decision**: total engine wall-time
-divided by all decisions made. Move generation, evaluation, filtering, and
-cube logic all run through each engine's own production code path. This
-measures compute cost, **not** playing strength.
+Single-core cost per decision of PureTD, gnubg 1.08.003, Open Sage and
+HedgeHog, each through its own production code path (move generation,
+evaluation, move filter, cube logic), on a fixed pool of decision points
+that every engine replays: checker decisions (board and dice, plus the cube
+state when cubeful) and pre-roll cube decisions (board and cube state).
 
-Method:
+PureTD runs through its C API ([c_api/](../../c_api/README.md)), one row
+per forward backend: `torch` (libtorch/ATen `addmm` on MKL; the paper's
+main tables) and `simd` (hand-written AVX2/AVX-512 kernels; the paper's
+optimized-kernel appendix).
 
-- **Same game count per row across boxes.** Native rows are seeded, so a row
-  replays an identical workload on every box and in every sweep
-  (`PureTD 0-ply cube-on`: the same 22,129 checker decisions each time), so the
-  workload contributes nothing to a cross-box difference. gnubg draws its own
-  dice internally, so its workload varies (19,829–21,206 checker decisions
-  across the five Zen 5 sweeps) and its ratios hold only statistically.
-- **A single pinned core, the same one for every engine** (`sched_setaffinity`;
-  `BENCH_CORE` selects it, `BENCH_NO_PIN` disables pinning). Wall-time is then
-  a true single-core cost even where an engine spawns helper threads. Rows or
-  sweeps timed on different cores are not comparable. `bench.sh` exports one
-  `BENCH_CORE` to all four scripts.
-- **Counting convention.** One checker decision per board-and-dice turn; one
-  cube decision per pre-roll turn in which the player on roll may double.
-- **The core is warmed before every timed region** (`BENCH_WARMUP_S`, default
-  3 s; a cache-neutral scalar spin in `bench_common._spin_ramp`). An idle core
-  sits at base clock and requires ~2 s of sustained load to reach boost
-  (3720 → 5005 MHz measured on Zen 5); timed cold, prob5 0-ply reads
-  0.197 ms/dec against 0.170 warm.
-- **Repeat each benchmark to estimate variance.**
-  `SWEEPS=5` runs the whole suite five times as five fresh processes (90 s idle
-  between them, `SWEEP_GAP`), writing `$OUTDIR/bench_<host>_sweep<N>.txt`.
-  `aggregate_sweeps.py` then reports each row as the mean of the five with a
-  95% t-interval over them.
-- **Game counts are tiered by measured cost**: `G_FAST`=600 for rows under
-  ~100 ms/game, `G_SLOW`=200 for the two Open Sage analyzer rows.
-- **The per-sweep output also carries within-sweep bootstrap CIs**
-  (`bench_common`, resampling calls or games). These are not the intervals the
-  tables quote. Resampling games estimates variation across different games;
-  repeating the sweep estimates reproducibility of the measurement, which is
-  the claim being made.
+## Protocol
 
-Scripts — **four**. Native engines (PureTD/prob5 + Open Sage) get one
-self-play file and one fixed-pool file, each dispatching on `--mode`/`--engine`;
-gnubg is split off because it runs inside the gnubg binary's own embedded
-Python (which can't import torch/numpy/bgsage — or even `random`):
-
-- `selfplay_bench.py` — all NATIVE self-play,
-  `--mode {cubeless,cubeful} --engine {puretd,sage}`. prob5 uses the
-  record-free fused chooser (move-gen + encode in one C call + one batched
-  forward, selection parity-verified vs the standard path); Sage uses its own
-  `BgBotAnalyzer` (cubeful) / native cubeless move selection.
-- `selfplay_bench_gnubg.py` — gnubg self-play; runs **inside** the gnubg
-  binary (`gnubg -t -q -p`). Its cube-off runs provide gnubg's cubeless rows.
-- `fixedpool_bench.py` — all NATIVE fixed-pool per-decision rows,
-  `--mode {cubeless,cubeful}` (see *Fixed-position pool benchmark* below).
-- `fixedpool_bench_gnubg.py` — gnubg fixed-pool; runs inside the gnubg binary,
-  `GNUBG_FP_MODE={cubeless,cubeful,both}`.
-
-Every tabulated rate is a five-sweep mean with a t-interval; the ATTRIBUTION
-lines in the raw output are single-run point estimates. `RUN_DEEP=1` adds
-multi-hour 1-ply self-play rows, which are not tabulated here.
-
-Ply numbering: `0-ply` = raw NN; `1-ply` = one level of lookahead. PureTD and
-gnubg use gnubg numbering; Open Sage's own API is XG-numbered (its `2P` = this
-1-ply).
-
-## Running
-
-**Whole suite, one command** (writes labeled result blocks to
-`$OUTDIR/bench_<host>.txt` at the default `SWEEPS=1`, or
-`$OUTDIR/bench_<host>_sweep<N>.txt` per sweep when `SWEEPS>1`. `OUTDIR`
-defaults to `$HOME/bench_results` — outside the repo, so a run never dirties
-the tracked tree; the committed `results/` directory holds only curated,
-published files):
-
-    BENCH_CORE=8 VENV=/path/to/venv/bin/python bash experiments/benchmarks/bench.sh
-
-`bench.sh` pins one core, runs all four scripts (gnubg + native,
-fixed-pool + self-play), and skips the multi-hour deep-search rows unless
-`RUN_DEEP=1`. `VENV` must be a python with torch **and** bgsage. The individual
-scripts, if you want one at a time:
-
-    # gnubg self-play — MUST use a threads-disabled build. Recipe (needs
-    # flex + bison): download the gnubg 1.08.003 source tarball from
-    # ftp.gnu.org/gnu/gnubg, then
-    #   ./configure --disable-threads --prefix=$HOME/gnubg-st && make -j && make install
-    # A stock (threaded) build polls at ~10 ms and reads ~99 moves/s at
-    # every ply, which is timing the poll loop, not the engine.
-    # BENCH_CORE must match the native runs below; rows timed on different
-    # cores are not comparable.
-    BENCH_CORE=8 GNUBG_BENCH_PLIES=0,1 GNUBG_BENCH_G0=600 GNUBG_BENCH_G1=600 \
-      $HOME/gnubg-st/bin/gnubg -t -q -p experiments/benchmarks/selfplay_bench_gnubg.py
-
-    # native self-play. --plies is OUR
-    # numbering (0/1-ply); Sage maps internally to sage_plies = plies+1.
-    # --games matches the per-row counts bench.sh uses (G_FAST=600, G_SLOW=200);
-    # the committed results were produced at these counts, not at the
-    # scripts' default of 300.
-    BENCH_CORE=8 \
-      python experiments/benchmarks/selfplay_bench.py --mode cubeful  --engine puretd --plies 0 --games 600
-    BENCH_CORE=8 \
-      python experiments/benchmarks/selfplay_bench.py --mode cubeful  --engine sage   --plies 1 --games 200
-    BENCH_CORE=8 \
-      python experiments/benchmarks/selfplay_bench.py --mode cubeless --engine puretd --plies 0 --games 600
-
-PureTD rows were measured with an MKL CPU-vendor shim preloaded, which makes
-MKL take its fast code paths on AMD; gnubg and Open Sage are torch-free and
-immune. The effect is strongly architecture-dependent — **+7.8% on Zen 3 but
-+51% on Zen 5** (measured 2026-08-24).
-
-### Refresh rule: a column is re-measured whole, never row by row
-
-**If any row in a column changes, re-measure every row in that column, in one
-session, on the same pinned core.**
-
-## Results — cubeful money (combined ms/decision; dec/s [95% CI]), one pinned core
-
-| engine | Zen 3 | Zen 5 |
+| | Zen 3 | Zen 5 |
 |---|---|---|
-| gnubg 0-ply | 0.029 (35,074 [34,532, 35,616]) | 0.018 (54,534 [53,902, 55,165]) |
-| PureTD 0-ply (4L) | 0.335 (2,988 [2,954, 3,022]) | 0.119 (8,391 [8,301, 8,481]) |
-| gnubg 1-ply, default pruning | 0.869 (1,151 [1,133, 1,168]) | 0.544 (1,839 [1,802, 1,876]) |
-| Open Sage 0-ply (analyzer) | 10.050 (100 [99, 100]) | 5.003 (200 [199, 200]) |
-| Open Sage 1-ply production | 34.014 (29 [29, 30]) | 19.342 (52 [51, 52]) |
+| CPU | AMD Ryzen 9 5950X | AMD Ryzen 5 9600X |
+| pinned core | 4 (SMT sibling 20 idle) | 2 (SMT sibling 8 idle) |
+| kernel | 6.8.0-149-generic | 6.8.0-147-generic |
+| cpufreq | acpi-cpufreq, schedutil, boost on | amd-pstate-epp, EPP performance |
+| results | [results/zen3_5950x_20261113/](results/zen3_5950x_20261113/) | [results/zen5_9600x_20261113/](results/zen5_9600x_20261113/) |
 
-## Results — cubeless money (checker ms/decision; dec/s [95% CI]), one pinned core
+Both: Ubuntu 24.04, gcc 13.3, glibc 2.39, Python 3.12, torch 2.5.1+cpu
+(MKL 2024.2), run 2026-11-13. One pinned core for every engine, box
+otherwise idle (`suite.sh` checks before each group). `env.txt` in each
+results directory has the full environment and binary md5s.
+[results/zen3_5900x_20261113/](results/zen3_5900x_20261113/) is a
+comparison host (Ryzen 9 5900X), not in the paper. Every raw file is
+stamped with the commit of the code that produced it.
 
-| engine | Zen 3 | Zen 5 |
+- Two groups (`suite.sh fast|slow`), each run as eight sweeps; a sweep runs
+  every job of its group once, each benchmark in a fresh process, one at a
+  time, with 90 s idle between sweeps (`SWEEP_GAP`).
+- `fast`: every 0-ply row, gnubg 1-ply, Open Sage 1-ply cubeless and
+  HedgeHog 0-ply.
+- `slow`: the other 1-ply rows (including Open Sage 1-ply pruned) and
+  gnubg 2-ply.
+- `cap` (network sizes, a `fast` job): run as its own eight sweeps after
+  `fast` and `slow`.
+- Every row times the full pools: 8,000 cubeless checker items; 10,000
+  checker and 6,000 cube items cubeful.
+- Every timed region follows a 5 s busy-loop clock ramp (`BENCH_WARMUP_S`,
+  set by `suite.sh`; the scripts' own default is 3 s) and 20 untimed
+  warm-up items.
+- A row is the mean of its eight sweeps with a 95% t-interval over them
+  (t(7) = 2.365, `aggregate_sweeps.py`); each results directory has the
+  aggregate of every job in `aggregate.txt`.
+- PureTD 1-ply rows (cubeful and prob5, both backends) use the C API root
+  move filter at 0.08 (`P1_ROOT_FILTER`; see Fairness).
+- gnubg: threads-disabled build (`--disable-threads`), timed through an
+  additive 185-line patch to its Python module (`gnubgmodule.c`, the
+  `benchpool` function) that calls `FindnSaveBestMoves` /
+  `GeneralCubeDecisionE` per item in C; no engine code is modified.
+- Open Sage: fixed pool only, timed by the loops in
+  [third_party_opponents/opensage/opensage_bench/sage_bench.cpp](../../third_party_opponents/opensage/opensage_bench/sage_bench.cpp), which
+  call its decision functions directly (see Fairness).
+- HedgeHog: fixed pool only, timed by the `hh_bench_*` loops in the shim
+  (engine `e8847f4`).
+
+Pools are fixed, so every sweep of a row times the same items, on both
+hosts. The t-interval is repeatability.
+The per-sweep bootstrap CI on each raw line is the sampling uncertainty of
+the fixed sample of items, which more sweeps do not reduce.
+
+## Fairness
+
+Every engine runs its production defaults:
+
+- gnubg: its pruning nets, the Normal move filter and its evaluation cache.
+- Open Sage: cubeless 1-ply uses its default move filter (the top 5 moves
+  within 0.08 at 0-ply). Its full-width cubeful 1-ply (the C API) has no
+  root filter: checker play scores every move and every reply. Wherever
+  Open Sage prunes replies (cubeless 1-ply, 1-ply cube decisions, the
+  pruned row), a roll with more than 16 legal replies has them ranked by
+  PubEval and the top 15 scored with the net. Cubeless rows attach its
+  bearoff database, as its analyzer does.
+- Open Sage 1-ply pruned (cubeful checker only, engine `sage-filt`; row
+  label `Open Sage 1-ply filtered` in the raw files):
+  `MultiPlyStrategy::best_move_index_cubeful` (SageBench kind 3), the
+  chooser its rollouts use, with the library default filter (the top 5
+  moves within 0.08 by 0-ply cubeful equity, then 1-ply rescoring) and
+  its rollout cube-efficiency setting (`cube_x`). The row to use is
+  `slow/sagewarm`; the same-named row in the committed `slow/bench` cleared
+  caches before every item. The shipped loop keeps caches, so a rerun of
+  `slow` gives the warm row directly. On every checker item of the
+  cubeful pool it picks the full-width move 97.98% of the time (97.50% of
+  the 8,073 items with a choice), losing 0.215 mEq per decision
+  ([sage_filt_check.cpp](../../third_party_opponents/opensage/opensage_bench/sage_filt_check.cpp),
+  [results/sage_filt_check_20261117.txt](results/sage_filt_check_20261117.txt)).
+- HedgeHog: full width; at 0-ply the successors of a decision are
+  evaluated in one batch with `eval_ensemble_successors`, which HedgeHog
+  ships but its own search does not call. Cubeful rows run with its Jacoby
+  rule on, as the pool's games and the other engines.
+- PureTD: full width at 0-ply; at 1-ply the benchmark's root filter, 0.08
+  (`P1_ROOT_FILTER`; the C API's default is full width; rows say
+  `root-filter 0.08`): every legal move is
+  screened at 0-ply, those within 0.08 of the best (and game-ending moves)
+  are expanded with every reply scored, and cube decisions are full 1-ply.
+  On every item of both committed pools the filtered choice
+  equals the full-width choice on 100% of the prob5 and 99.91% of the
+  cubeful decisions (7 of 8,073; 0.010 mEq/decision), expanding 5.7 and
+  4.7 of about 20.5 candidates ([rootf_validate.py](rootf_validate.py),
+  [results/rootf_validate_20261011.txt](results/rootf_validate_20261011.txt)).
+
+Caches:
+
+- gnubg keeps its evaluation cache across items.
+- Open Sage keeps its caches across items, except in its full-width
+  cubeful 1-ply rows: each checker item starts on cleared caches and the
+  caches are cleared after each cube decision, both outside the timer, as
+  its C API clears them after every 1-ply cube decision. The pruned row
+  clears them once before the timed items (untimed), then keeps them, as
+  within one of its rollouts.
+- PureTD has no evaluation cache.
+
+Single thread everywhere (gnubg `--disable-threads`, MKL/OpenMP/ATen 1
+thread, Open Sage `parallel_evaluate=False`). No engine batches across
+decisions. Fixed-pool items are converted to each engine's native format
+before timing; every engine's items are then timed inside native code
+(`CLOCK_MONOTONIC`) around one full decision, with no Python call in the
+timed region. The pools include dances and forced moves, timed as each
+engine handles them. Open Sage (bgsage 2.0.20260907): cubeful checker and cube
+decisions are the functions its C API (`bgsage_mobile_analyze`) runs,
+without the C API's JSON reply and without the second 1-ply evaluation it
+makes after a cube decision for that reply; cubeless decisions are its move
+generation and `best_move_index` (the call behind its Python package's
+`best_move_index`). On every item of both pools, at 0-ply and 1-ply,
+cubeful picks and cube decisions equal the C API's and cubeless picks equal
+`best_move_index`'s with the bearoff database attached
+([sage_pick_check.py](sage_pick_check.py),
+[results/sage_pick_check_20261113.txt](results/sage_pick_check_20261113.txt)).
+
+| engine | timed per item: checker / cube |
+|---|---|
+| PureTD | `bgc_best_move` (move generation, encoding, forward, selection) / `bgc_offer_double` (both evaluations + decision) |
+| gnubg | `FindnSaveBestMoves` + `RefreshMoveList` / `GeneralCubeDecisionE` + `FindCubeDecision` (`gnubg.benchpool`, [third_party_opponents/gnubg/gnubg_bench/](../../third_party_opponents/gnubg/gnubg_bench/)) |
+| Open Sage | `possible_boards` + candidate scoring (cubeful), `possible_boards` + `best_move_index_cubeful` (pruned), `possible_boards` + `best_move_index` (cubeless) / `cube_decision_1ply`, `cube_decision_nply` ([third_party_opponents/opensage/opensage_bench/](../../third_party_opponents/opensage/opensage_bench/sage_bench.cpp)) |
+| HedgeHog | `hh_best_move` (cubeful), `hh_best_move_cubeless` / `hh_double_action` (`hh_bench_*` loops in the shim) |
+
+Build flags: PureTD and the HedgeHog shim `-O3 -march=native`, Open Sage
+its wheel's `-O3 -ffast-math -funroll-loops -mavx2 -mfma`, gnubg its
+configure flags with `--enable-simd=fma`.
+
+## Inputs
+
+- PureTD cubeful:
+  [best_models/history/cubeful_money_512_512_256_256_6afda0f8.pt](../../best_models/history/cubeful_money_512_512_256_256_6afda0f8.pt)
+  (md5 `6afda0f8`). The scripts load `best_models/cubeful_money_512_512_256_256.pt`,
+  which holds a later net of the same shape; copy the history file there to
+  time the committed net.
+- PureTD cubeless (prob5):
+  [best_models/history/cubeless_prob5_512_512_256_256_ac95a983.pt](../../best_models/history/cubeless_prob5_512_512_256_256_ac95a983.pt)
+  (md5 `ac95a983`), likewise for `best_models/cubeless_prob5_512_512_256_256.pt`.
+- Network-size job: the 16 checkpoints of the network-size table, found by name in
+  `best_models/`, `best_models/experimental/` and
+  `best_models/experimental/small_models/` and pinned by md5
+  ([capacity_costbench.py](capacity_costbench.py) `MANIFEST`).
+- PureTD C API: `VENV=<python with torch> bash c_api/build.sh torch simd`
+  (`torch` links that interpreter's libtorch).
+- gnubg 1.08.003 built `--disable-threads --enable-simd=fma` with the
+  `gnubg.benchpool` patch: `bash third_party_opponents/gnubg/gnubg_bench/build.sh
+  $HOME/gnubg-bench` (needs flex, bison, glib, python3 headers; without
+  texinfo it prints `makeinfo: command not found`, which is harmless). A
+  threaded build polls at 10 ms and reads ~99 moves/s at every ply; an
+  unpatched build times the fixed pool per Python call and says so.
+- [Open Sage](https://github.com/markbgsage/bgsage) `v2.0.20260907` exactly
+  (bgsage 1.x gives different rows, and releases before 1.5 are
+  AGPL-3.0-or-later; commit `4b10c69318c3b80e2a7618232540b10a76217d20`),
+  production model `stage11`; the fixed-pool loops built against its engine
+  library with the wheel's flags (`opensage_bench/build.sh`, needs cmake), and its C API
+  (`opensage_mobile_build.sh`), which the agreement checks and
+  `tests/test_sage_bench.py` need.
+- HedgeHog engine `e8847f4` (optional): shim (with the `hh_bench_*` loops)
+  and `.ogxf` models per
+  [third_party_opponents/hedgehog/README.md](../../third_party_opponents/hedgehog/README.md).
+- Pools: [fixedpool_positions.json](fixedpool_positions.json), 8,000
+  cubeless checker points (board and dice) from seeded gnubg-nn (GNU Backgammon's nets) 0-ply self-play;
+  [fixedpool_cubeful_positions.json](fixedpool_cubeful_positions.json), the
+  first 10,000 checker points (board, dice, cube state) and 6,000 cube points
+  of seeded PureTD cubeful self-play (seed 1, Jacoby on), generated by an
+  earlier 4L cubeful checkpoint (md5 `77a3205c`). `fixedpool_bench.py --mode
+  cubeful --regen-pool` overwrites it with a pool from the current cubeful
+  model.
+
+Setup, from the repo root. The committed rows used torch 2.5.1+cpu;
+`requirements.txt` pins 2.13.0, which also works.
+
+```bash
+python3 -m venv venv
+venv/bin/pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+venv/bin/pip install -r requirements.txt bgsage==2.0.20260907   # includes pytest
+VENV=$PWD/venv/bin/python bash c_api/build.sh torch simd
+bash third_party_opponents/gnubg/gnubg_bench/build.sh $HOME/gnubg-bench
+bash third_party_opponents/opensage/opensage_bench/build.sh      # libsage_bench.so
+bash third_party_opponents/opensage/opensage_mobile_build.sh     # libbgsage_mobile.so
+venv/bin/python -m pytest -q tests/test_sage_bench.py
+```
+
+## Commands
+
+The whole suite, from the repo root. `suite.sh` runs one group as eight
+sweeps, one job at a time, and resumes a group from its finished sweep
+files (use a fresh `<run>` for a new run). `VENV` is a python with torch and
+bgsage. `ROWS` selects rows: `gnubg`, `puretd`, `sage` (the `bench.sh`
+rows), `hh` (HedgeHog) and `cap` (network sizes); default `all`, which
+runs `cap` inside the `fast` sweeps. Without HedgeHog, drop `hh`.
+
+```bash
+export BENCH_CORE=<core> VENV=$PWD/venv/bin/python GNUBG=$HOME/gnubg-bench/bin/gnubg
+ROWS=gnubg,puretd,sage,hh bash experiments/benchmarks/suite.sh ~/bench_results/<run> fast   # bench.sh fast tier, HedgeHog 0-ply
+ROWS=gnubg,puretd,sage bash experiments/benchmarks/suite.sh ~/bench_results/<run> slow      # bench.sh slow tier
+ROWS=cap bash experiments/benchmarks/suite.sh ~/bench_results/<run> fast                    # network sizes, own sweeps
+python experiments/benchmarks/aggregate_sweeps.py ~/bench_results/<run>/fast/bench_sweep*.txt   # one job at a time
+```
+
+The committed run is these three commands, in this order; in its raw
+files, `rows=,all,` in the `bench.sh` headers means `gnubg,puretd,sage`.
+The Open Sage pruned row (`slow/sagewarm`) is the `fixedpool_bench.py
+--mode cubeful --engines sage-filt --plies 1` command run alone afterwards,
+eight sweeps with the same gaps. One sweep takes about 5.5 min (`fast`),
+46 min (`slow`) and 6 min (`cap`) on the 5950X, and 5, 33 and 5.5 min on
+the 9600X; eight sweeps of `fast` and `slow`, gaps included, take about
+7.3 h and 5.3 h.
+
+Smoke tests: `SMOKE=1` (`suite.sh` only) times 30 items per row, one sweep,
+no idle check; `aggregate_sweeps.py` needs at least two sweeps, so add
+`NSWEEPS=2 SWEEP_GAP=0` to test the aggregation. `bench.sh` ignores
+`SMOKE`; its smoke setting is `FP_CAP=30`. `bench.sh` alone runs both tiers
+(`TIER=all`) as one sweep (`SWEEPS=1`).
+
+The jobs of one sweep (`bench.sh`, then the extra `suite.sh` jobs). The
+gnubg script runs inside the gnubg binary's own interpreter
+(`GNUBG_FP_CAP=30` for a smoke run). PureTD rows are labelled
+`prob5c[<b>]` (cubeless) and `PureTD-C[<b>]` (cubeful) for backend `<b>`
+(`CAPI_BACKENDS`, default `torch simd`).
+
+```bash
+export BENCH_CORE=<core>
+G=$HOME/gnubg-bench/bin/gnubg
+
+# gnubg: cubeless and cubeful checker, cube; 0/1-ply (fast), 2-ply (slow)
+GNUBG_FP_MODE=both GNUBG_FP_PLIES=0,1 $G -t -q -p third_party_opponents/gnubg/fixedpool_bench_gnubg.py
+GNUBG_FP_MODE=both GNUBG_FP_PLIES=2 $G -t -q -p third_party_opponents/gnubg/fixedpool_bench_gnubg.py
+
+# fast: full pools
+python experiments/benchmarks/fixedpool_bench.py --mode cubeless --configs prob5c-0ply,sage-0ply,sage-1ply --backends torch,simd
+python experiments/benchmarks/fixedpool_bench.py --mode cubeful --engines puretdc,sage0 --backends torch,simd
+# slow (sage-filt: Open Sage 1-ply pruned)
+python experiments/benchmarks/fixedpool_bench.py --mode cubeless --configs prob5c-1ply --backends torch,simd --root-filter 0.08
+python experiments/benchmarks/fixedpool_bench.py --mode cubeful --engines puretdc,sage,sage-filt --plies 1 --backends torch,simd --root-filter 0.08
+
+# HedgeHog 0-ply (fast; suite.sh job hh0)
+python experiments/benchmarks/fixedpool_bench.py --mode cubeless --configs prob5c-0ply,hh-fox-0ply,hh-aureus-0ply --backends torch,simd
+python experiments/benchmarks/fixedpool_bench.py --mode cubeful --engines puretdc,hh-fox0,hh-aureus0 --backends torch,simd
+
+# network sizes (fast; job cap): 0-ply checker (and cube, cubeful nets) of each checkpoint
+python experiments/benchmarks/capacity_costbench.py --models all --backends torch,simd
+```
+
+`capacity_sweeps.sh` runs the network-size job alone as eight sweeps
+(`OUTDIR`, default `~/bench_results/capacity`).
+
+Agreement checks (each prints one line per row: items, agree, over the C
+API's 1 s budget, differ). The C API's budget is wall time, so each worker
+gets its own core: `N` at most the physical core count minus one.
+
+```bash
+python experiments/benchmarks/sage_pick_check.py --workers N --cores 1-N         # loops vs C API / best_move_index
+python experiments/benchmarks/sage_capi_vs_analyzer.py --workers N --cores 1-N   # C API vs BgBotAnalyzer
+```
+
+The pruned-vs-full-width check is a C++ tool built next to
+`libsage_bench.so`; its header gives the item format and arguments:
+
+```bash
+cmake --build third_party_opponents/opensage/opensage_bench/build/cmake --target sage_filt_check
+python -c "import sys; sys.path.insert(0, 'experiments/benchmarks'); import fixedpool_bench as fb
+for b, d, c in fb.sage_items(fb.load_cubeful_pool()[0]): print(*b, *d, *c)" > items.txt   # md5 e3c9b107
+MD=$(python -c "import bgsage, os; print(os.path.join(os.path.dirname(bgsage.__file__), '_assets', 'models'))")
+BO=$(python -c "import bgsage.weights as w; print(w.bearoff_db_path())")
+third_party_opponents/opensage/opensage_bench/build/cmake/sage_filt_check items.txt "$MD" "$BO" 0 10000 > sfc.txt
+```
+
+`START COUNT` (here `0 10000`) is an item range, to split the pool across
+processes; the columns `idx` to `loss` match the per-item lines of
+[results/sage_filt_check_20261117.txt](results/sage_filt_check_20261117.txt).
+
+## Results
+
+Decisions/s, mean of eight sweeps [95% t-interval]; in parentheses the
+per-decision cost relative to PureTD `torch` 0-ply on the same benchmark
+and host (its rate over the row's). Zen 3 = Ryzen 9 5950X, Zen 5 = Ryzen 5
+9600X. Raw sweeps: `results/<host>/{fast,slow}/<job>_sweep<i>.txt`; aggregates:
+`results/<host>/aggregate.txt`. PureTD 1-ply = root filter 0.08.
+
+### Cubeless money, fixed pool (checker)
+
+| engine | depth | Zen 5 | Zen 3 |
+|---|---|---|---|
+| PureTD torch | 0-ply | 5,094 [5,060, 5,127] (1.00×) | 4,548 [4,536, 4,560] (1.00×) |
+| PureTD simd | 0-ply | 36,835 [36,670, 37,000] (0.14×) | 15,496 [15,459, 15,533] (0.29×) |
+| gnubg | 0-ply | 42,728 [42,573, 42,884] (0.12×) | 34,619 [34,476, 34,762] (0.13×) |
+| Open Sage | 0-ply | 19,861 [19,796, 19,925] (0.26×) | 16,933 [16,849, 17,016] (0.27×) |
+| PureTD torch | 1-ply | 80.0 [80.0, 80.0] (64×) | 77.4 [77.3, 77.5] (59×) |
+| PureTD simd | 1-ply | 557 [556, 558] (9.1×) | 222 [221, 223] (20×) |
+| gnubg | 1-ply | 1,338 [1,335, 1,341] (3.8×) | 1,004 [1,001, 1,008] (4.5×) |
+| Open Sage | 1-ply | 1,087 [1,083, 1,091] (4.7×) | 824 [816, 832] (5.5×) |
+| gnubg | 2-ply | 72.4 [72.3, 72.5] (70×) | 53.5 [53.4, 53.6] (85×) |
+
+### Cubeful money, fixed pool
+
+Open Sage pruned: checker only, from `slow/sagewarm`.
+
+| engine | depth | checker Zen 5 | checker Zen 3 | cube Zen 5 | cube Zen 3 |
+|---|---|---|---|---|---|
+| PureTD torch | 0-ply | 5,638 [5,633, 5,643] (1.00×) | 5,055 [5,045, 5,065] (1.00×) | 24,513 [24,255, 24,771] (1.00×) | 12,957 [12,874, 13,041] (1.00×) |
+| PureTD simd | 0-ply | 43,442 [43,148, 43,736] (0.13×) | 18,006 [17,955, 18,057] (0.28×) | 264,045 [262,902, 265,188] (0.09×) | 111,245 [110,780, 111,710] (0.12×) |
+| gnubg | 0-ply | 41,607 [41,344, 41,870] (0.14×) | 34,171 [33,896, 34,447] (0.15×) | 714,856 [712,357, 717,355] (0.03×) | 604,875 [597,551, 612,200] (0.02×) |
+| Open Sage | 0-ply | 20,265 [20,186, 20,344] (0.28×) | 16,727 [16,643, 16,810] (0.30×) | 349,126 [347,644, 350,609] (0.07×) | 276,195 [273,823, 278,567] (0.05×) |
+| PureTD torch | 1-ply | 63.5 [63.4, 63.5] (89×) | 62.0 [61.7, 62.2] (82×) | 136 [136, 136] (180×) | 134 [134, 134] (97×) |
+| PureTD simd | 1-ply | 475 [474, 476] (11.9×) | 185 [185, 186] (27×) | 1,052 [1,050, 1,055] (23×) | 420 [418, 421] (31×) |
+| gnubg | 1-ply | 1,436 [1,428, 1,444] (3.9×) | 1,094 [1,091, 1,097] (4.6×) | 4,107 [4,083, 4,130] (6.0×) | 3,173 [3,165, 3,181] (4.1×) |
+| Open Sage | 1-ply | 52.0 [51.5, 52.4] (108×) | 40.2 [39.7, 40.7] (126×) | 1,873 [1,863, 1,883] (13.1×) | 1,465 [1,451, 1,479] (8.8×) |
+| Open Sage pruned | 1-ply | 1,197 [1,184, 1,209] (4.7×) | 910 [904, 915] (5.6×) | – | – |
+| gnubg | 2-ply | 75.3 [75.1, 75.4] (75×) | 56.5 [56.4, 56.6] (89×) | 248 [248, 249] (99×) | 188 [188, 188] (69×) |
+
+### Network sizes, fixed pool
+
+The one- to six-layer cubeful and prob5 nets of
+[../capacity/README.md](../capacity/README.md), timed by
+[capacity_costbench.py](capacity_costbench.py) (job `cap`, its own eight
+sweeps; standalone: [capacity_sweeps.sh](capacity_sweeps.sh)). 0-ply
+checker decisions/s; factors against the production net of the same
+family, backend and host. Sweeps: `results/<host>_20261113/fast/capacity_sweep*.txt`;
+cube rows in `aggregate.txt`. Table:
+`python experiments/capacity/network_size_table.py --bench`.
+
+| model | hidden | params | Zen 5 torch | Zen 3 torch | Zen 5 simd | Zen 3 simd |
+|---|---|---|---|---|---|---|
+| cubeful 1-layer | [512] | 103,425 | 28,284 [28,074, 28,494] (0.20×) | 24,440 [24,347, 24,534] (0.21×) | 189,388 [188,808, 189,968] (0.23×) | 112,868 [112,431, 113,305] (0.16×) |
+| cubeful 2-layer | [512,512] | 366,081 | 8,581 [8,570, 8,591] (0.66×) | 7,561 [7,546, 7,576] (0.66×) | 64,810 [64,573, 65,047] (0.67×) | 27,626 [27,551, 27,701] (0.65×) |
+| cubeful 3-layer | [512,512,256] | 497,153 | 6,386 [6,380, 6,392] (0.88×) | 5,660 [5,641, 5,678] (0.89×) | 46,574 [46,428, 46,719] (0.94×) | 19,482 [19,448, 19,516] (0.92×) |
+| cubeful 4-layer (reference) | [512,512,256,256] | 562,945 | 5,646 [5,641, 5,652] (1.00×) | 5,018 [5,008, 5,028] (1.00×) | 43,550 [43,452, 43,647] (1.00×) | 17,931 [17,901, 17,960] (1.00×) |
+| cubeful 5-layer | [512,512,256,256,256] | 628,737 | 5,062 [5,057, 5,068] (1.12×) | 4,509 [4,501, 4,517] (1.11×) | 37,750 [37,632, 37,867] (1.15×) | 15,485 [15,462, 15,508] (1.16×) |
+| cubeful 5-layer wide | [768,512,256,256,256] | 811,265 | 3,972 [3,967, 3,977] (1.42×) | 3,538 [3,530, 3,546] (1.42×) | 27,665 [27,509, 27,821] (1.57×) | 11,032 [11,010, 11,054] (1.63×) |
+| cubeful 6-layer wide | [768,512,256,256,256,256] | 877,057 | 3,673 [3,668, 3,678] (1.54×) | 3,274 [3,268, 3,280] (1.53×) | 24,309 [24,178, 24,440] (1.79×) | 9,678 [9,650, 9,706] (1.85×) |
+| cubeful 5-layer 768x768 | [768,768,256,256,256] | 1,073,665 | 3,080 [3,078, 3,083] (1.83×) | 2,739 [2,733, 2,744] (1.83×) | 19,768 [19,604, 19,931] (2.20×) | 7,765 [7,748, 7,782] (2.31×) |
+| prob5 1-layer | [512] | 103,429 | 22,737 [22,700, 22,774] (0.23×) | 18,620 [18,561, 18,678] (0.24×) | 162,613 [162,310, 162,916] (0.23×) | 96,122 [95,595, 96,649] (0.16×) |
+| prob5 2-layer | [512,512] | 366,085 | 7,559 [7,550, 7,568] (0.68×) | 6,514 [6,504, 6,524] (0.69×) | 52,973 [52,782, 53,163] (0.70×) | 22,746 [22,693, 22,799] (0.67×) |
+| prob5 3-layer | [512,512,256] | 496,133 | 5,786 [5,778, 5,794] (0.89×) | 5,072 [5,063, 5,080] (0.88×) | 41,728 [41,504, 41,951] (0.88×) | 17,554 [17,464, 17,643] (0.87×) |
+| prob5 4-layer (reference) | [512,512,256,256] | 561,925 | 5,125 [5,119, 5,130] (1.00×) | 4,484 [4,463, 4,504] (1.00×) | 36,848 [36,704, 36,993] (1.00×) | 15,328 [15,213, 15,444] (1.00×) |
+| prob5 5-layer | [512,512,256,256,256] | 627,717 | 4,599 [4,595, 4,604] (1.11×) | 4,048 [4,043, 4,054] (1.11×) | 33,490 [33,350, 33,630] (1.10×) | 13,906 [13,844, 13,967] (1.10×) |
+| prob5 5-layer wide | [768,512,256,256,256] | 809,221 | 3,623 [3,620, 3,627] (1.41×) | 3,197 [3,187, 3,207] (1.40×) | 26,829 [26,776, 26,881] (1.37×) | 10,796 [10,678, 10,914] (1.42×) |
+| prob5 6-layer wide | [768,512,256,256,256,256] | 875,013 | 3,357 [3,354, 3,360] (1.53×) | 2,964 [2,958, 2,970] (1.51×) | 25,394 [25,320, 25,467] (1.45×) | 10,213 [10,150, 10,275] (1.50×) |
+| prob5 5-layer 768x768 | [768,768,256,256,256] | 1,071,621 | 2,814 [2,811, 2,817] (1.82×) | 2,483 [2,476, 2,491] (1.81×) | 20,315 [20,258, 20,371] (1.81×) | 8,060 [7,998, 8,121] (1.90×) |
+
+### HedgeHog, fixed pool
+
+Engine `e8847f4`, 0-ply, same hosts and runs (`fast/hh0`). Factors
+against the PureTD `torch` 0-ply rows of the tables above (the HedgeHog
+0-ply job re-times them within 1.6%).
+
+Cubeless checker:
+
+| model | Zen 5 | Zen 3 |
 |---|---|---|
-| gnubg 0-ply (cube-off) | 0.053 (18,973 [18,530, 19,417]) | 0.033 (30,371 [29,827, 30,915]) |
-| Open Sage 0-ply (`best_move_index`) | 0.365 (2,742 [2,727, 2,758]) | 0.165 (6,061 [6,008, 6,114]) |
-| PureTD prob5 0-ply | 0.447 (2,237 [2,230, 2,244]) | 0.169 (5,911 [5,892, 5,929]) |
-| gnubg 1-ply, default pruning (cube-off) | 1.430 (699 [690, 709]) | 0.890 (1,124 [1,101, 1,146]) |
-| Open Sage 1-ply production | 1.780 (562 [560, 564]) | 1.024 (976 [962, 991]) |
+| Fox | 23,818 [23,665, 23,971] (0.21×) | 21,803 [21,613, 21,992] (0.21×) |
+| Aureus | 14,580 [13,988, 15,171] (0.35×) | 7,717 [7,448, 7,985] (0.59×) |
 
-> **The prob5 rows above are stale:** measured with the superseded `c8b2b265`.
-> Prod is the 4L256 `ac95a983`, ~5-8% slower (+6.4% parameters). Per the
-> refresh rule the whole column is due a re-run; the figures below are from a
-> separate 2026-08-24 session, so they are magnitude only, not table rows.
->
-> | prob5 0-ply, dec/s | Zen 3, no shim | Zen 3, +shim | Zen 5, no shim | Zen 5, +shim |
-> |---|---|---|---|---|
-> | 4L256 `ac95a983` (prod) | 2059 | 2262 | 3831 | 5639 |
-> | 512.512.256.128 `c8b2b265` | 2239 | 2413 | 4013 | 6055 |
->
-> 1-ply moves the same way (Zen 3 10.3 vs 10.9; Zen 5 26.3 vs 27.6 dec/s).
+Cubeful checker:
 
-
-Both tables are the mean of **five independent sweeps** (2026-08-11); brackets
-are 95% t-intervals over those five, not within-run bootstrap CIs. Per-sweep
-values are in `results/selfplay_zen3_epyc7713p_20260811.txt` and
-`results/selfplay_zen5_9995wx_20260811.txt`.
-
-Every engine's 0-ply row is its in-play per-call cost (gnubg `findbestmove`
-cube-off, Sage `best_move_index`, PureTD fused `choose_next_state`), so Sage and
-PureTD are near-parity at 0-ply and both ~5-8x behind gnubg. The gap is not
-harness overhead: PureTD's loop-free fixed-pool kernel is only ~1.1x its in-play
-number (`results/fixedpool_*`).
-
-Not benchmarked: Sage's fully native C++ self-play loop
-(`bgbot_cpp.play_games_pair_vs_self`). It cannot run the production net —
-`GamePlanPairStrategy requires exactly 17 weight paths and hidden sizes,
-got 19/19` — so it is restricted to the 17-net stage7/stage8 models, an
-older generation than the 19-net stage9 config every Open Sage number here uses.
-The tabulated `best_move_index` rows are the production config throughout.
-
-## Measurement notes and caveats
-
-- **gnubg's session-start auto-played game is excluded** from its counts.
-- **gnubg and Open Sage run their default production settings** — gnubg's
-  pruning neural nets plus Normal move filter, Open Sage's production root
-  filter — verified applied in-session.
-- **Open Sage does not currently implement efficient APIs for cubeful money
-  play or for self-play**, so we use the fastest paths it provides. Only its
-  cubeless fixed-position measurement is truly representative of its
-  evaluation cost.
-- **Open Sage's analyzer spawns ~2 internal threads** even at
-  `parallel_threads=1`. Pinned 1-ply cost is within 10% of unpinned, and 0-ply
-  is faster pinned. Pinned numbers are quoted — rigorously single-core.
-- **Quoted CIs are t-intervals over five independent sweeps** (t(4)=2.776), not
-  within-sweep bootstrap CIs. Each sweep contributes one number per row — itself
-  a ratio-of-sums over that sweep — and the five are the sample. The self-play
-  games are seeded, so every sweep replays identical work and the spread is pure
-  machine variation (boost residency, thermal state, cache and allocator
-  layout). Across both hosts: between-sweep sd median 0.53%, max 3.29%, with the
-  fixed-pool rows tighter since their timed region excludes per-game
-  bookkeeping. Do NOT pool raw per-game points across sweeps — games in a sweep
-  share its state, so pooling treats clustered data as independent and gives an
-  interval several times too narrow.
-
-## Strength (mEMG), not speed
-
-- `../offline_analysis/Sage_mEMG_calculation.md` — Open Sage money-game mEMG
-  via gnubg N-ply.
-- `../offline_analysis/run_cubeless_memg.py` / `run_cubeful_memg.py` —
-  cubeless / cubeful mEMG drivers.
-
-## Dependencies
-
-- This repo (parent); `c_engine/` buildable by `gcc`; PyTorch, NumPy.
-- gnubg 1.08.003 built `--disable-threads` (recipe above) — for the gnubg rows.
-- [Open Sage](https://github.com/markbgsage/bgsage) `v1.3.20260723` (commit `a9576e8ab300e36969329e842962232883f7d90d`)
-  (`pip install bgsage`) — optional, only for the Sage rows.
-
-## Fixed-position pool benchmark
-
-A second, independent methodology over a shared pool of 8,000 realistic
-decision points (board + dice), committed once as `fixedpool_positions.json`
-(seeded gnubg 0-ply cubeless-money self-play; full provenance in the artifact's
-meta block). `fixedpool_bench_gnubg.py` runs INSIDE the threads-disabled
-official build and times gnubg's own `findbestmove` (default pruning + Normal
-filter) and `cfevaluate` (cubeful evaluation), pinned to one core;
-`fixedpool_bench.py --mode {cubeless,cubeful}` does the native engines
-(PureTD/prob5 + Open Sage) on the same pools:
-
-    # gnubg  (GNUBG_FP_MODE = cubeless | cubeful | both)
-    GNUBG_FP_MODE=both GNUBG_FP_PLIES=0,1 \
-      $HOME/gnubg-st/bin/gnubg -t -q -p experiments/benchmarks/fixedpool_bench_gnubg.py
-    # native engines
-    python experiments/benchmarks/fixedpool_bench.py --mode cubeless
-    python experiments/benchmarks/fixedpool_bench.py --mode cubeful --cap 10000  # full pool, matches the committed results
-
-The CUBEFUL rows replay a second committed artifact,
-`fixedpool_cubeful_positions.json` — the first 10,000 checker points
-(board + dice + cube state) and first 6,000 cube points (board + cube state) of
-one seeded prod-cubeful self-play pass (253 games; regenerate deterministically
-with `fixedpool_bench.py --mode cubeful --regen-pool`). ALL engines — gnubg
-included — replay identical positions with identical per-position cube states;
-49% of the cube points are recube situations (cube ≥ 2, owned), matching real
-cubeful play. Per-position cube states matter: centered `cfevaluate` measures 6%
-costlier than owned-at-2 and 21% costlier than owned-at-4 at 1-ply (0.409 vs 0.385
-vs 0.337 ms), so a constant-centered convention would overstate gnubg's cube
-cost.
-
-| `findbestmove` cubeless (ms/move [95% CI]) | Zen 3 | Zen 5 |
+| model | Zen 5 | Zen 3 |
 |---|---|---|
-| 0-ply | 0.0505 [0.0500, 0.0511] | 0.0301 [0.0299, 0.0303] |
-| 1-ply | 1.304 [1.292, 1.316] | 0.798 [0.794, 0.802] |
+| Fox | 25,260 [25,135, 25,386] (0.22×) | 23,012 [22,749, 23,275] (0.22×) |
+| Aureus | 14,676 [14,319, 15,034] (0.38×) | 8,214 [7,935, 8,492] (0.62×) |
 
-| `cfevaluate` (ms/eval [95% CI], shared cubeful pool) | Zen 3 | Zen 5 |
+Cube:
+
+| model | Zen 5 | Zen 3 |
 |---|---|---|
-| 0-ply | 0.00484 [0.00482, 0.00486] | 0.00285 [0.00282, 0.00289] |
-| 1-ply | 0.4130 [0.4080, 0.4181] | 0.2590 [0.2582, 0.2598] |
-
-Fixed-pool and self-play checker costs agree within ~15% for gnubg (+4.7 to
-+15.5%), prob5 0-ply (+2.6 to +5.2%) and Sage 1-ply (+5.0 to +15.2%), with
-self-play the costlier: its wall-clock carries game bookkeeping and dance-turn
-handling that the denominator (decisions) excludes. One row sits outside the
-band:
-
-- **Sage 0-ply**: self-play costs 2.7× (Zen 5) to 4.0× (Zen 3) the fixed-pool
-  figure — 0.165/0.365 ms against 0.062/0.091 ms fixed-pool, an absolute gap of
-  0.103 ms (Zen 5) and 0.273 ms (Zen 3). prob5 0-ply, measured the same way, is
-  within ~5% of its fixed-pool cost on both hosts (0.169/0.447 ms self-play
-  against 0.167/0.424 ms fixed-pool, a gap of 0.002 and 0.023 ms).
-
-Full tables with CIs (five-sweep t-intervals): self-play rows in
-`results/selfplay_zen3_epyc7713p_20260811.txt` /
-`results/selfplay_zen5_9995wx_20260811.txt`; fixed-position rows in
-`results/fixedpool_zen3_epyc7713p_20260811.txt` /
-`results/fixedpool_zen5_9995wx_20260811.txt` (one bench.sh run produced
-both; the fixed-position files carry the split rows plus the cube-state
-sensitivity and timing-overhead measurement notes).
+| Fox | 322,780 [316,268, 329,293] (0.08×) | 295,332 [292,289, 298,375] (0.04×) |
+| Aureus | 207,682 [198,646, 216,719] (0.12×) | 122,675 [118,702, 126,648] (0.11×) |
