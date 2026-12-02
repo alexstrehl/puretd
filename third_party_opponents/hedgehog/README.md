@@ -46,7 +46,7 @@ by `$HH_FOX` / `$HH_AUREUS` (benchmarks) and `$HH_MODEL` (tests):
 
 The models are for non-commercial use
 ([hedgehog-bg.com/community](https://hedgehog-bg.com/community)) and are not
-covered by this repository's MIT licence.
+covered by this repository's MIT license.
 
 ## Engine configuration
 

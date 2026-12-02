@@ -4,12 +4,12 @@ Adapters that put other backgammon engines behind the `Agent` interface, for
 head-to-head play (`play_models.py`, `experiments/head_to_head/run.py`) and
 the fixed-pool benchmarks (`experiments/benchmarks/`). No third-party engines
 or weights are included, apart from the gnubgmodule.c lines in benchpool.patch
-and the two files adapted from Open Sage (below); each engine is installed or
+and the three files adapted from Open Sage (below); each engine is installed or
 built from its own pinned release. An adapter is imported only when a side spec names its
-engine. The adapters are MIT (root `LICENSE`) except three files:
+engine. The adapters are MIT (root `LICENSE`) except four files:
 `gnubg/gnubg_bench/benchpool.patch` (GPL-3.0-or-later; it modifies GNU
-Backgammon) and `opensage/opensage_bench/sage_bench.cpp` and
-`sage_filt_check.cpp` (MPL-2.0; adapted from Open Sage).
+Backgammon) and `opensage/opensage_bench/sage_bench.cpp`,
+`sage_filt_check.cpp` and `CMakeLists.txt` (MPL-2.0; adapted from Open Sage).
 
 ## gnubg
 
@@ -47,7 +47,7 @@ Side specs: `gnubg-ext` (production pruning nets and move filter),
 specifications `docs/OGID.md`, `docs/OGXM_FORMAT_SPEC.md`,
 `docs/OGXM_JSON_SPEC.md`, `docs/OGXM_V1_FORMAT_SPEC.md` and
 `docs/OGXM_V1_JSON_SPEC.md`, which are CC BY 4.0. The vendored Highway
-(`hwy/`) carries its own licence (Apache-2.0 or BSD-3-Clause). Pinned: engine
+(`hwy/`) carries its own license (Apache-2.0 or BSD-3-Clause). Pinned: engine
 `e8847f4`; models fox v0.34 and aureus v0.12 (md5s in
 [hedgehog/README.md](hedgehog/README.md)).
 HedgeHog's models are available for non-commercial use per
@@ -78,7 +78,8 @@ different rows, and releases before 1.5 are AGPL-3.0-or-later.
   Sage's native C API (`libbgsage_mobile.so`, `$BGSAGE_MOBILE_LIB` overrides).
 - `opensage/opensage_bench/`: `sage_bench.cpp`, the fixed-pool benchmark loops, and
   `sage_filt_check.cpp`, the pruned-chooser agreement check (both MPL-2.0,
-  adapted from Open Sage's `cpp/src/mobile.cpp`); its CMake file and `build.sh`.
+  adapted from Open Sage's `cpp/src/mobile.cpp`); `CMakeLists.txt` (MPL-2.0,
+  adapted from Open Sage's `mobile/CMakeLists.txt`) and `build.sh`.
 
 Install: `pip install bgsage==2.0.20260907`. Native C API:
 `bash third_party_opponents/opensage/opensage_mobile_build.sh`. Benchmark

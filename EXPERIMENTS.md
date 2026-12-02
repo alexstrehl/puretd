@@ -51,7 +51,7 @@ Sections as Table 4. Open Sage, pruned: section `slow/sagewarm` (engine `sage-fi
 
 ## Table 7: Learned versus heuristic cube handling
 
-Not reproducible from this repository: the heuristic-cube baseline is not included.
+Not reproducible from this repository. To avoid potential license conflicts, the heuristic-cube baseline (Prob5Jan, which uses Janowski's cubeful conversion) is not included. For a complete implementation, see GNU Backgammon (https://www.gnu.org/software/gnubg/).
 
 ## Table 8: Cube-handling ablation
 
@@ -91,7 +91,7 @@ PureTD C API, `torch` and `simd` backends, in the same sweeps as Tables 11 and 1
 
 ## Table 21: Cube-handling comparison with a larger training budget for prob5
 
-Not reproducible from this repository: the heuristic-cube baseline and the table's four nets (cubeful cycle 3 and prob5 cycle 5, two runs) are not included.
+Not reproducible from this repository. To avoid potential license conflicts, the heuristic-cube baseline (Prob5Jan, which uses Janowski's cubeful conversion) is not included, and neither are the table's four nets (cubeful cycle 3 and prob5 cycle 5, two runs). For a complete implementation, see GNU Backgammon (https://www.gnu.org/software/gnubg/).
 
 ## Table 22: Cube-handling ablation, cycle-5 models
 
