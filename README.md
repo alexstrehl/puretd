@@ -267,6 +267,12 @@ Inspired by and references:
 - Gerry Tesauro's TD-Gammon and related work
 - [GNU Backgammon](https://www.gnu.org/software/gnubg/): the baseline opponent and benchmark (its 1.08.003 binary, driven over the external-player socket; `benchpool.patch` adds a timing loop to it); the cubeless benchmark pool comes from gnubg-nn (GNU Backgammon's nets) 0-ply self-play; ply depths follow its numbering
 
+## LLM Usage
+
+Nearly all of the code for this work was written by Claude (Anthropic) using Claude Code, under the author’s
+direction. The author developed the methods and designed the experiments. Claude designed the
+optimized SIMD evaluation kernel.
+
 ## License
 
 MIT ([LICENSE](LICENSE)), except [third_party_opponents/gnubg/gnubg_bench/benchpool.patch](third_party_opponents/gnubg/gnubg_bench/benchpool.patch) (GPL-3.0-or-later; it modifies GNU Backgammon; license text in [COPYING](third_party_opponents/gnubg/gnubg_bench/COPYING) beside it) and [third_party_opponents/opensage/opensage_bench/sage_bench.cpp](third_party_opponents/opensage/opensage_bench/sage_bench.cpp), [sage_filt_check.cpp](third_party_opponents/opensage/opensage_bench/sage_filt_check.cpp) and [CMakeLists.txt](third_party_opponents/opensage/opensage_bench/CMakeLists.txt) (MPL-2.0; adapted from Open Sage). The optional opponents are installed separately under their own licenses: GNU Backgammon (GPL-3.0-or-later), gnubg-nn (GPL-3.0), Open Sage (MPL-2.0) and HedgeHog (MIT; its models are for non-commercial use only); see [third_party_opponents/README.md](third_party_opponents/README.md). Training, play and the C API need no third-party opponent; without them only this repository's MIT license (and the two BSD-3-Clause notices named in the next sentence) applies. `c_api/puretd.c` contains MT19937 code (Matsumoto and Nishimura) and `cuda_graph_step.py` contains Adam-step code from PyTorch, each under the BSD-3-Clause notice in that file.
